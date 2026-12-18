@@ -1,17 +1,116 @@
-name: hiropos_mobile
-description: Application Android compagnon pour HiroPOS DZ (douchette Wi-Fi, stock, prix et clients)
-publish_to: 'none'
-version: 1.0.0+1
+name: Build HiroPOS Android APK
 
-environment:
-  sdk: '>=3.2.0 <4.0.0'
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
 
-dependencies:
-  flutter:
-    sdk: flutter
-  http: ^1.2.0
-  shared_preferences: ^2.3.0
-  qr_code_scanner_plus: ^2.0.6
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
 
-flutter:
-  uses-material-design: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android scaffold if missing
+        run: |
+          if [ ! -f android/settings.gradle ] && [ ! -f android/settings.gradle.kts ]; then
+            cp pubspec.yaml pubspec.yaml.bak
+            cp lib/main.dart main.dart.bak
+            flutter create . --platforms=android --org com.hiropos.dz --project-name hiropos_mobile
+            mv pubspec.yaml.bak pubspec.yaml
+            mkdir -p lib
+            mv main.dart.bak lib/main.dart
+          fi
+
+      - name: Patch AndroidManifest.xml and Gradle for camera + local HTTP
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              xml = f.read()
+
+          perms = [
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+              '<uses-permission android:name="android.permission.CAMERA" />',
+              '<uses-feature android:name="android.hardware.camera" android:required="false" />',
+          ]
+          insert_perms = ""
+          for p in perms:
+              name = re.search(r'android:name="([^"]+)"', p).group(1)
+              if name not in xml:
+                  insert_perms += "    " + p + "\n"
+          if insert_perms:
+              xml = re.sub(r'(<manifest[^>]*>)', r'\1\n' + insert_perms, xml, count=1)
+
+          if 'android:usesCleartextTraffic' not in xml:
+              xml = xml.replace('<application', '<application\n        android:usesCleartextTraffic="true"', 1)
+
+          xml = re.sub(r'android:label="[^"]*"', 'android:label="HiroPOS DZ"', xml, count=1)
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(xml)
+
+          kts_path = "android/app/build.gradle.kts"
+          groovy_path = "android/app/build.gradle"
+          if os.path.exists(kts_path):
+              with open(kts_path, "r", encoding="utf-8") as f:
+                  g = f.read()
+              g = re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion', 'minSdk = 21', g)
+              g = re.sub(r'minSdk\s*=\s*\d+', lambda m: 'minSdk = 21' if int(re.search(r'\d+', m.group(0)).group()) < 21 else m.group(0), g)
+              if 'isMinifyEnabled' not in g:
+                  g = re.sub(
+                      r'(getByName\("release"\)\s*\{)',
+                      r'\1\n            isMinifyEnabled = false\n            isShrinkResources = false',
+                      g
+                  )
+              if 'lint {' not in g:
+                  g = g.replace('android {', 'android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }', 1)
+              with open(kts_path, "w", encoding="utf-8") as f:
+                  f.write(g)
+          elif os.path.exists(groovy_path):
+              with open(groovy_path, "r", encoding="utf-8") as f:
+                  g = f.read()
+              g = re.sub(r'minSdkVersion\s+flutter\.minSdkVersion', 'minSdkVersion 21', g)
+              g = re.sub(r'minSdk\s+flutter\.minSdkVersion', 'minSdk 21', g)
+              if 'minifyEnabled' not in g:
+                  g = re.sub(
+                      r'(release\s*\{)',
+                      r'\1\n            minifyEnabled false\n            shrinkResources false',
+                      g
+                  )
+              if 'lintOptions' not in g and 'lint {' not in g:
+                  g = g.replace('android {', 'android {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }', 1)
+              with open(groovy_path, "w", encoding="utf-8") as f:
+                  f.write(g)
+          print("AndroidManifest and Gradle patched cleanly.")
+          PY
+
+      - name: Install Flutter packages
+        run: flutter pub get
+
+      - name: Build Release APK
+        run: flutter build apk --release --no-tree-shake-icons
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HiroPOS-DZ-Android-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 30
+          
