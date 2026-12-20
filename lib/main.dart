@@ -91,6 +91,15 @@ class PosClient {
     required this.address,
     required this.debt,
   });
+
+  factory PosClient.fromLocalJson(Map<String, dynamic> j) => PosClient(
+        key: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        phone: (j['phone'] ?? '').toString(),
+        address: (j['address'] ?? '').toString(),
+        debt: (j['debt'] as num?)?.toDouble() ?? 0.0,
+      );
+
   factory PosClient.fromSupabaseJson(Map<String, dynamic> j) => PosClient(
         key: (j['client_key'] ?? '').toString(),
         name: (j['name'] ?? '').toString(),
@@ -168,13 +177,16 @@ class AppConfig {
   final bool isArabic;
   final bool autoSend;
 
+  // Local Wi-Fi PC API
   final String localUrl;
   final String localApiKey;
 
+  // Supabase Cloud
   final String sbUrl;
   final String sbKey;
   final String sbEmail;
   final String sbPassword;
+
   const AppConfig({
     this.mode = 'cloud',
     this.isArabic = false,
@@ -239,7 +251,7 @@ class AppConfig {
     String? sbEmail,
     String? sbPassword,
   }) =>
-    AppConfig(
+      AppConfig(
         mode: mode ?? this.mode,
         isArabic: isArabic ?? this.isArabic,
         autoSend: autoSend ?? this.autoSend,
@@ -265,6 +277,10 @@ class ApiResult<T> {
     this.statusCode = 0,
   });
 }
+
+// ============================================================
+// Date Helper (for expiry alert filtering on Cloud mode)
+// ============================================================
 
 String _thirtyDaysFromNowIso() {
   final d = DateTime.now().add(const Duration(days: 30));
@@ -501,7 +517,7 @@ class SupabaseCloudClient {
     } catch (e) {
       return ApiResult(ok: false, error: _friendlyNetErr(e, cfg.isArabic));
     }
-    }
+  }
 
   static Future<ApiResult>> testConnection(AppConfig cfg) async {
     clearSession();
@@ -742,7 +758,7 @@ class SupabaseCloudClient {
       'barcode': cleanBc,
       'status': 'pending',
       'error_msg': '',
-      ;
+    };
 
     final pRes = await _authedSend(
       cfg,
@@ -973,6 +989,7 @@ class LocalPosClient {
     }
   }
 }
+
 // ============================================================
 // Root App & Home Shell
 // ============================================================
@@ -1567,7 +1584,366 @@ class _ProductEditorPageState extends State<ProductEditorPage> {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    _statusMsg,
+                    _error,
+                    style: const TextStyle(color: Color(0xFFB91C1C), fontWeight: FontWeight.bold),
+                  ),
+                ),
+              Container(
+                padding: const EdgeInsets.all(10),
+                margin: const EdgeInsets.only(bottom: 14),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFDBEAFE),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  ar
+                      ? 'يُحفظ التعديل فوراً في السحابة، ويُطبَّق تلقائياً على قاعدة بيانات الكمبيوتر بمجرد فتح HiroPOS DZ مع الإنترنت.'
+                      : 'La modification est enregistree tout de suite dans le cloud, puis appliquee automatiquement sur le PC des que HiroPOS DZ est connecte.',
+                  style: const TextStyle(fontSize: 12.5, color: Color(0xFF1E3A8A)),
+                ),
+              ),
+              ElevatedButton.icon(
+                onPressed: _saving ? null : _save,
+                icon: _saving
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                      )
+                    : const Icon(Icons.cloud_upload),
+                label: Text(
+                  _isEdit
+                      ? (ar ? 'حفظ التعديلات' : 'Enregistrer les modifications')
+                      : (ar ? 'إضافة المنتج الآن' : 'Ajouter ce produit'),
+                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF0F766E),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================
+// Tab 1: Scanner (Cloud: Lookup / Edit / Add  |  Local: Live POS Cart)
+// ============================================================
+
+class ScannerTab extends StatefulWidget {
+  final AppConfig config;
+  final Future<void> Function(bool) onToggleAutoSend;
+
+  const ScannerTab({
+    super.key,
+    required this.config,
+    required this.onToggleAutoSend,
+  });
+
+  @override
+  State<ScannerTab> createState() => _ScannerTabState();
+}
+
+class _ScannerTabState extends State<ScannerTab> {
+  final GlobalKey _qrKey = GlobalKey(debugLabel: 'QR');
+  final TextEditingController _manualCtrl = TextEditingController();
+  QRViewController? _controller;
+  StreamSubscription<Barcode>? _scanSub;
+
+  bool _cameraPaused = false;
+  bool _flashOn = false;
+  bool _busy = false;
+  int _qty = 1;
+  String _lastCode = '';
+  DateTime _lastScanAt = DateTime.fromMillisecondsSinceEpoch(0);
+  PosArticle? _lastArticle;
+  String _notFoundBarcode = '';
+  String _statusMsg = '';
+  bool _statusError = false;
+
+  @override
+  void reassemble() {
+    super.reassemble();
+    if (Platform.isAndroid) _controller?.pauseCamera();
+  }
+
+  @override
+  void dispose() {
+    _scanSub?.cancel();
+    _manualCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onQRViewCreated(QRViewController controller) {
+    _controller = controller;
+    _scanSub?.cancel();
+    _scanSub = controller.scannedDataStream.listen((scanData) {
+      final code = (scanData.code ?? '').trim();
+      if (code.isEmpty) return;
+      final now = DateTime.now();
+      if (code == _lastCode && now.difference(_lastScanAt).inMilliseconds < 2200) {
+        return;
+      }
+      if (_busy) return;
+      _lastCode = code;
+      _lastScanAt = now;
+      _processBarcode(code);
+    });
+  }
+
+  Future<void> _processBarcode(String barcode) async {
+    final ar = widget.config.isArabic;
+    setState(() {
+      _busy = true;
+      _statusError = false;
+      _notFoundBarcode = '';
+      _statusMsg = ar ? 'جاري البحث: $barcode ...' : 'Recherche : $barcode ...';
+    });
+
+    if (widget.config.isCloud) {
+      final res = await SupabaseCloudClient.findByBarcode(widget.config, barcode);
+      if (!mounted) return;
+      if (!res.ok) {
+        setState(() {
+          _busy = false;
+          _lastArticle = null;
+          _statusError = true;
+          _statusMsg = res.error;
+        });
+      } else if (res.data == null) {
+        setState(() {
+          _busy = false;
+          _lastArticle = null;
+          _notFoundBarcode = barcode;
+          _statusError = true;
+          _statusMsg = ar
+              ? 'المنتج غير موجود ($barcode) — يمكنك إضافته الآن.'
+              : 'Produit introuvable ($barcode) — vous pouvez l\'ajouter.';
+        });
+      } else {
+        setState(() {
+          _busy = false;
+          _lastArticle = res.data;
+          _statusError = false;
+          _statusMsg = ar ? 'تم العثور على المنتج.' : 'Produit trouve.';
+        });
+      }
+      return;
+    }
+
+    if (widget.config.localApiKey.trim().isEmpty) {
+      setState(() {
+        _busy = false;
+        _statusError = true;
+        _statusMsg = ar
+            ? 'أدخل رمز API أولاً في الإعدادات.'
+            : 'Configurez l\'IP et la cle API dans Config.';
+      });
+      return;
+    }
+
+    if (widget.config.autoSend) {
+      final res = await LocalPosClient.sendScanToCart(widget.config, barcode, _qty);
+      if (!mounted) return;
+      if (res.ok && res.data != null) {
+        final artJson = res.data!['article'] as Map<String, dynamic>?;
+        final addedQty = (res.data!['addedQty'] as num?)?.toInt() ?? _qty;
+        setState(() {
+          _busy = false;
+          _lastArticle = artJson != null ? PosArticle.fromLocalJson(artJson) : null;
+          _statusError = false;
+          _statusMsg = ar
+              ? 'تم الإرسال إلى الكاشير (×$addedQty): ${_lastArticle?.name ?? barcode}'
+              : 'Envoye a la caisse (×$addedQty) : ${_lastArticle?.name ?? barcode}';
+        });
+      } else {
+        setState(() {
+          _busy = false;
+          _statusError = true;
+          _statusMsg = res.error;
+        });
+      }
+    } else {
+      final res = await LocalPosClient.findByBarcode(widget.config, barcode);
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _lastArticle = res.data;
+        _statusError = !res.ok || res.data == null;
+        _statusMsg = !res.ok
+            ? res.error
+            : (res.data == null
+                ? (ar ? 'غير موجود.' : 'Article introuvable.')
+                : (ar ? 'تم العثور على المنتج.' : 'Article trouve.'));
+      });
+    }
+  }
+
+  Future<void> _openEditor({PosArticle? article, String? barcode}) async {
+    await _controller?.pauseCamera();
+    if (!mounted) return;
+    final saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => ProductEditorPage(
+          config: widget.config,
+          existing: article,
+          initialBarcode: barcode,
+        ),
+      ),
+    );
+    if (mounted && !_cameraPaused) {
+      await _controller?.resumeCamera();
+    }
+    if (saved == true && mounted) {
+      final bc = article?.barcode ?? barcode ?? '';
+      if (bc.isNotEmpty) _processBarcode(bc);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ar = widget.config.isArabic;
+    final cur = ar ? 'دج' : 'DA';
+    final cloud = widget.config.isCloud;
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: SizedBox(
+              height: 220,
+              child: Stack(
+                children: [
+                  QRView(
+                    key: _qrKey,
+                    onQRViewCreated: _onQRViewCreated,
+                    overlay: QrScannerOverlayShape(
+                      borderColor: const Color(0xFF38BDF8),
+                      borderRadius: 12,
+                      borderLength: 28,
+                      borderWidth: 6,
+                      cutOutWidth: 260,
+                      cutOutHeight: 135,
+                    ),
+                  ),
+                  Positioned(
+                    bottom: 8,
+                    right: 8,
+                    child: Row(
+                      children: [
+                        FloatingActionButton.small(
+                          heroTag: 'flash',
+                          backgroundColor: Colors.black54,
+                          foregroundColor: Colors.white,
+                          onPressed: () async {
+                            await _controller?.toggleFlash();
+                            final st = await _controller?.getFlashStatus();
+                            if (mounted) setState(() => _flashOn = st ?? false);
+                          },
+                          child: Icon(_flashOn ? Icons.flash_on : Icons.flash_off),
+                        ),
+                        const SizedBox(width: 8),
+                        FloatingActionButton.small(
+                          heroTag: 'pause',
+                          backgroundColor: Colors.black54,
+                          foregroundColor: Colors.white,
+                          onPressed: () async {
+                            if (_cameraPaused) {
+                              await _controller?.resumeCamera();
+                            } else {
+                              await _controller?.pauseCamera();
+                            }
+                            if (mounted) setState(() => _cameraPaused = !_cameraPaused);
+                          },
+                          child: Icon(_cameraPaused ? Icons.play_arrow : Icons.pause),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _manualCtrl,
+                  decoration: InputDecoration(
+                    hintText: ar ? 'أدخل الباركود يدوياً...' : 'Code-barres manuel...',
+                    isDense: true,
+                    border: const OutlineInputBorder(),
+                    prefixIcon: const Icon(Icons.keyboard),
+                  ),
+                  onSubmitted: (v) {
+                    if (v.trim().isNotEmpty) {
+                      _processBarcode(v.trim());
+                      _manualCtrl.clear();
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: _busy
+                    ? null
+                    : () {
+                        final v = _manualCtrl.text.trim();
+                        if (v.isNotEmpty) {
+                          _processBarcode(v);
+                          _manualCtrl.clear();
+                        }
+                      },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF0F766E),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                ),
+                child: const Icon(Icons.search),
+              ),
+            ],
+          ),
+          if (!cloud) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Text(ar ? 'الكمية:' : 'Qte :', style: const TextStyle(fontWeight: FontWeight.bold)),
+                IconButton(
+                  onPressed: _qty > 1 ? () => setState(() => _qty--) : null,
+                  icon: const Icon(Icons.remove_circle_outline),
+                ),
+                Text('$_qty', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                IconButton(
+                  onPressed: () => setState(() => _qty++),
+                  icon: const Icon(Icons.add_circle_outline),
+                ),
+                const Spacer(),
+                Text(ar ? 'إرسال تلقائي' : 'Envoi auto', style: const TextStyle(fontSize: 12.5)),
+                Switch(value: widget.config.autoSend, onChanged: widget.onToggleAutoSend),
+              ],
+            ),
+          ] else
+            const SizedBox(height: 10),
+          if (_statusMsg.isNotEmpty)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _statusError ? const Color(0xFFFEE2E2) : const Color(0xFFDCFCE7),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                _statusMsg,
                 style: TextStyle(
                   fontWeight: FontWeight.bold,
                   color: _statusError ? const Color(0xFFB91C1C) : const Color(0xFF166534),
@@ -1844,7 +2220,7 @@ class _StockTabState extends State<StockTab> {
               ),
             ),
           ),
-       if (cloud && pendingCount > 0)
+          if (cloud && pendingCount > 0)
             Container(
               width: double.infinity,
               margin: const EdgeInsets.fromLTRB(12, 6, 12, 2),
@@ -2035,7 +2411,7 @@ class _ClientsDashboardTabState extends State<ClientsDashboardTab> {
         ),
       );
 
-  override
+  @override
   Widget build(BuildContext context) {
     final ar = widget.config.isArabic;
     final cur = ar ? 'دج' : 'DA';
@@ -2375,3 +2751,12 @@ class _SettingsTabState extends State<SettingsTab> {
                       ),
                     ),
                   ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
